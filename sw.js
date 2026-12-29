@@ -5,7 +5,7 @@ const NAME = 'cdwakero', STORE = NAME + '-1';
 const FIXED = /^https:\/\/(cdn\.jsdelivr\.net\/npm\/three@|fonts\.gstatic\.com\/)/, OUTSIDE = /^https:\/\/fonts\.googleapis\.com\//;
 const THREE = 'https://cdn.jsdelivr.net/npm/three@0.170.0/'; // index.html の importmap と同じ版にする
 importScripts('jk/groups.js'); // グループの一覧(self.HG)
-const CORE = ['./', 'jk/groups.js', ...self.HG.map((g) => `jk/${g.id}.js`), 'manifest.webmanifest', 'images/app/192.png',
+const CORE = ['./', 'jk/groups.js', ...self.HG.map((g) => `jk/${g.id}.js`), 'manifest.webmanifest', 'images/app/192.png', 'images/logo.webp',
   ...['build/three.module', 'examples/jsm/environments/RoomEnvironment', 'examples/jsm/geometries/RoundedBoxGeometry'].map((f) => `${THREE}${f}.js`)];
 
 const keyOf = (href) => { const u = new URL(href, self.registration.scope); return u.origin === location.origin ? u.origin + u.pathname : u.href; }; // ?v= などが付いていても、同じファイル
