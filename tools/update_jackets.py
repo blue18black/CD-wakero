@@ -1,18 +1,19 @@
-"""新しく出たCDのジャケ写を、ゲームに足す。GitHub Actions が毎朝動かす(手でも動く: python tools/update_jackets.py)
+"""ハロー！プロジェクト公式サイト(helloproject.com)から、全グループのCDのジャケ写をそろえる
+GitHub Actions が毎朝動かす(手でも動く: python tools/update_jackets.py)
 
-1. 各グループの公式サイトの作品一覧から、発売日を過ぎた新しい作品を探す
-     超ときめき♡宣伝部 toki-sen.com / 私立恵比寿中学 shiritsuebichu.jp / Juice=Juice・つばきファクトリー helloproject.com
-2. ジャケ写を img フォルダに入れる(sin=シングル、al=アルバム、mal=ミニアルバム、ep=EP、dig=配信だけの曲)
-3. ゲームが使う1枚の絵 jk/グループ名.js を作り直す
+1. グループの一覧と名前とグループカラーを読む。新しいグループも自動で入る(研修生は入れない)
+2. 発売日を過ぎたCD(シングル・アルバム・EP)のうち、まだないジャケ写を img-hello/グループ/ に入れる
+3. ゲームが使う jk/groups.js(グループの一覧) と jk/グループ.js(ジャケ写を1枚にまとめた絵) を作り直す
 """
-import base64, datetime, html, io, json, re, sys, time, unicodedata, urllib.error, urllib.parse, urllib.request
+import base64, datetime, html, io, json, math, re, sys, time, unicodedata, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 from PIL import Image, ImageCms, ImageOps
 
 ROOT = Path(__file__).resolve().parent.parent
-# ライブ音源や別バージョンは、新しい作品ではないので入れない
-SKIP = re.compile(r'concert|コンサート|ライブ|\blive\b|first take|special edition|remix|\bver\.', re.I)
-KIND = {'single': 'sin', 'シングル': 'sin', 'album': 'al', 'アルバム': 'al', 'mini album': 'mal', 'mini-album': 'mal', 'ミニアルバム': 'mal', 'ep': 'ep', 'digital': 'dig', 'デジタル': 'dig', 'distribution': 'dig'}
+BASE = 'https://helloproject.com'
+# 舞台のサウンドトラックや箱物は、グループの新作ではないので入れない
+SKIP = re.compile(r'演劇女子部|サウンド\s*ト?ラック|オリジナルキャスト|ミュージカル|musical|\bBOX\b', re.I)
+OLD_NAMES = {'angerme': ['スマイレージ', 'S/mileage']}  # 改名前の名前
 
 
 def get(url):
@@ -27,28 +28,6 @@ def get(url):
             time.sleep(wait)
 
 
-def text(s):
-    return html.unescape(re.sub(r'<[^>]+>', '', s)).strip()
-
-
-def tokisen():
-    page = get('https://toki-sen.com/discography').decode('utf-8')
-    for item in page.split('class="music-list-item"')[1:]:
-        link, date, cat, image = re.search(r'<h3><a href="(/musics/\d+)">(.*?)</a>', item, re.S), re.search(r'datetime="([\d-]+)"', item), re.search(r'music-category">(.*?)</div>', item, re.S), re.search(r'<img[^>]* src="([^"]+)"', item)
-        if link and date and cat and image:
-            yield {'id': link[1], 'title': text(link[2]), 'date': date[1], 'kind': text(cat[1]), 'image': urllib.parse.urljoin('https://toki-sen.com', html.unescape(image[1]))}
-
-
-def ebichu():
-    page = get('https://www.shiritsuebichu.jp/discography/').decode('utf-8')
-    for m in re.finditer(r'<a href="([^"]+)" class="disc-list-body">(.*?)</a>', page, re.S):
-        item, cat = m[2], re.search(r'disc-list-cat">(.*?)</p>', m[2], re.S)
-        image, date = re.search(r'data-src="([^"]+)"', item), re.search(r'disc-list-date">\s*([\d.]+)', item)
-        if cat and image and date:
-            yield {'id': m[1].rstrip('/').rsplit('/', 1)[1], 'title': re.sub(r'^「([^「」]*)」$', r'\1', text(re.search(r'disc-list-title">(.*?)</p>', item, re.S)[1])),
-                   'date': date[1].replace('.', '-'), 'kind': text(cat[1]), 'image': html.unescape(image[1])}
-
-
 def revive(v):
     """公式サイト(Astro)の [型, 値] という書き方を、ふつうの値に戻す"""
     if not isinstance(v, list):
@@ -56,51 +35,6 @@ def revive(v):
     if v[0] == 1:
         return [revive(x) for x in v[1]]
     return {k: revive(x) for k, x in v[1].items()} if len(v) > 1 and isinstance(v[1], dict) else v[1] if len(v) > 1 else None
-
-
-def hello(slug, artist):
-    def read():
-        base = 'https://helloproject.com'
-        page = get(f'{base}/{slug}/release/').decode('utf-8')
-        tag = re.search(r'<astro-island[^>]*component-url="[^"]*/Release\.[^"]*"[^>]*>', page)[0]
-        props = {k: revive(v) for k, v in json.loads(html.unescape(re.search(r'\sprops="([^"]*)"', tag)[1])).items()}
-        items, year = list(props.get('newRelease') or []), datetime.date.today().year
-        for y in (year - 1, year):
-            try:
-                items += json.loads(get(f"{base}/json/{props['versionDir']}/{y}_releases.json"))['items']
-            except urllib.error.HTTPError as e:  # 年の初めは、まだその年のデータがない
-                if e.code != 404:
-                    raise
-        for r in items:
-            if (r.get('image') or {}).get('url') and unicodedata.normalize('NFKC', r.get('releaseName') or '') == artist:
-                yield {'id': r['id'], 'title': r['title'], 'date': r.get('date') or '', 'kind': (r.get('category') or [''])[0], 'image': urllib.parse.urljoin(base, r['image']['url'])}
-    return read
-
-
-# since: この日までの作品は、もう手で入れてある
-GROUPS = {
-    'tokisen': {'read': tokisen, 'since': '2026-05-20'},
-    'ebichu': {'read': ebichu, 'since': '2026-04-22'},
-    'juice': {'read': hello('juicejuice', 'Juice=Juice'), 'since': '2026-06-24'},
-    'tsubaki': {'read': hello('tsubakifactory', 'つばきファクトリー'), 'since': '2026-06-03'},
-}
-
-
-def plain(name):
-    return re.sub(r'[\W_]', '', unicodedata.normalize('NFKC', name)).lower()
-
-
-def releases(g, has_dig):
-    today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).date().isoformat()
-    items = list(g['read']())
-    if not items:
-        raise ValueError('1つも読めない。公式サイトの作りが変わったかもしれない')
-    out = []
-    for r in sorted(items, key=lambda r: r['date']):
-        kind = KIND.get(r['kind'].lower())
-        if kind and (kind != 'dig' or has_dig) and g['since'] < r['date'] <= today and not SKIP.search(r['title']):
-            out.append((kind, r))
-    return out
 
 
 def picture(path):
@@ -116,62 +50,127 @@ def picture(path):
     return im.convert('RGBA')
 
 
-def build(js, data, folder):
-    cols, cell, files = data['cols'], data['cell'], data['files']
-    data['rows'] = -(-len(files) // cols)
-    sheet = Image.new('RGBA', (cols * cell, data['rows'] * cell))
-    for i, f in enumerate(files):
-        im = ImageOps.fit(picture(folder / f), (cell, cell), Image.LANCZOS)
-        sheet.paste(im, (i % cols * cell, i // cols * cell), im)
+def props(page):
+    tag = re.search(r'<astro-island[^>]*component-url="[^"]*/Release\.[^"]*"[^>]*>', page)[0]
+    return {k: revive(v) for k, v in json.loads(html.unescape(re.search(r'\sprops="([^"]*)"', tag)[1])).items()}
+
+
+def plain(name):
+    return re.sub(r'[\W_ー]', '', unicodedata.normalize('NFKC', name)).lower()
+
+
+def groups():
+    page = get(BASE + '/').decode('utf-8')
+    css = ''.join(get(urllib.parse.urljoin(BASE, u)).decode('utf-8') for u in re.findall(r'<link rel="stylesheet" href="(/[^"]+\.css)"', page))
+    out = {}
+    for slug, name in re.findall(r'<a href="/([a-z0-9_-]+)/"[^>]*class="[^"]*NavigationLink--group[^"]*"[^>]*>([^<]+)</a>', page):
+        if slug not in out and 'kenshusei' not in slug:
+            c = re.search(rf'--color-{slug}-primary:\s*(#[0-9a-fA-F]{{3,6}})', css)
+            out[slug] = {'id': slug, 'name': html.unescape(name).strip(), 'color': c[1].lower() if c else '#0080cb'}
+    if not out:
+        raise ValueError('グループの一覧を読めない。公式サイトの作りが変わったかもしれない')
+    return out
+
+
+def releases(gs, everything):
+    """グループごとの、発売ずみのCD。古い順"""
+    today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).date().isoformat()
+    items, years, folder, ids = [], set(), None, {}
+    for slug in gs:
+        p = props(get(f'{BASE}/{slug}/release/').decode('utf-8'))
+        ids[slug] = int(p['fixedFilterProps']['selectedGroupIds'][0])
+        folder = p['versionDir']
+        items += p.get('newRelease') or []
+        years |= {int(y) for y in p.get('years') or []}
+        time.sleep(.2)
+    this = datetime.date.today().year
+    for y in sorted(y for y in years | {this} if everything or y >= this - 1):
+        try:
+            items += json.loads(get(f'{BASE}/json/{folder}/{y}_releases.json'))['items']
+        except urllib.error.HTTPError as e:  # 年の初めは、まだその年のデータがない
+            if e.code != 404:
+                raise
+        time.sleep(.2)
+    if not items:
+        raise ValueError('CDの一覧を読めない。公式サイトの作りが変わったかもしれない')
+    out = {}
+    for slug, g in gs.items():
+        names = [plain(n) for n in [re.sub(r"['’]\d\d$", '', g['name']), *OLD_NAMES.get(slug, [])]]
+        seen, out[slug] = set(), []
+        for r in sorted(items, key=lambda r: (r.get('date') or '', r['id'])):
+            kind, artist, title = (r.get('category') or [''])[0], r.get('releaseName') or '', r.get('title') or ''
+            if (ids[slug] in map(int, r.get('artistsSearch') or []) and (r.get('image') or {}).get('url') and '' < (r.get('date') or '') <= today
+                    and (kind == 'ep' or kind in ('single', 'album') and (r.get('categoryLabel') or '').startswith('CD'))
+                    and any(n in plain(artist) for n in names) and not re.search(r'[×&＆]|V\.A', artist) and not SKIP.search(title)
+                    and plain(title) not in seen):
+                seen.add(plain(title))
+                out[slug].append({'id': str(r['id']), 'title': title, 'image': urllib.parse.urljoin(BASE, r['image']['url'])})
+    return out
+
+
+def webp(im, quality):
     buf = io.BytesIO()
-    sheet.save(buf, 'WEBP', quality=84, method=6)
-    data['src'] = 'data:image/webp;base64,' + base64.b64encode(buf.getvalue()).decode()
-    js.write_text(f"(window.JK ||= {{}}).{js.stem} = {json.dumps(data, ensure_ascii=False, separators=(',', ':'))};\n", encoding='utf-8', newline='\n')
+    im.save(buf, 'WEBP', quality=quality, method=6)
+    return 'data:image/webp;base64,' + base64.b64encode(buf.getvalue()).decode()
+
+
+def sheet(folder, files, cols, cell):
+    out = Image.new('RGB', (cols * cell, -(-len(files) // cols) * cell), 'white')
+    for i, f in enumerate(files):
+        out.paste(Image.open(folder / f'{f}.webp').convert('RGB').resize((cell, cell), Image.LANCZOS), (i % cols * cell, i // cols * cell))
+    return out
+
+
+def dump(v):
+    return json.dumps(v, ensure_ascii=False, separators=(',', ':'))
 
 
 def main():
-    failed = 0
-    for name, g in GROUPS.items():
-        js = ROOT / 'jk' / f'{name}.js'
-        if not js.exists():
-            continue
-        data = json.loads(js.read_text(encoding='utf-8').split('=', 2)[2].strip().rstrip(';'))
-        folder = next(d for d in (ROOT / f'img-{name}', ROOT / 'img') if d.is_dir())
-        files, names, ids = data['files'], data.setdefault('names', {}), data.setdefault('ids', [])
-        mark = re.search(r'[-_]', files[0])[0]
-        pad = 2 if re.search(r'[-_]0', files[0]) else 1
-        try:
-            found = releases(g, any(f.startswith('dig') for f in files))
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
-            print(f'{name}: 公式サイトの一覧を取れなかった({e})')
-            failed += 1
-            continue
-        have, added = {(re.match('[a-z]+', f)[0], plain(t)) for f, t in names.items()}, 0
-        for kind, r in found:
-            title = r['title']
-            if r['id'] in ids or (kind, plain(title)) in have:
+    gs, jk, failed = groups(), ROOT / 'jk', 0
+    jk.mkdir(exist_ok=True)
+    old = {}
+    for slug in gs:
+        if (jk / f'{slug}.js').exists():
+            old[slug] = json.loads((jk / f'{slug}.js').read_text(encoding='utf-8').split('=', 2)[2].strip().rstrip(';'))
+    everything = '--all' in sys.argv or any(s not in old for s in gs)
+    listing = []
+    for slug, found in releases(gs, everything).items():
+        d, folder, added = old.get(slug) or {'files': [], 'names': []}, ROOT / 'img-hello' / slug, 0
+        folder.mkdir(parents=True, exist_ok=True)
+        have = {plain(t) for t in d['names']}
+        for r in found:
+            if r['id'] in d['files'] or plain(r['title']) in have:
                 continue
             try:
                 im = picture(io.BytesIO(get(r['image'])))
-                size = min(1000, *im.size)
-                im = ImageOps.fit(Image.alpha_composite(Image.new('RGBA', im.size, 'white'), im).convert('RGB'), (size, size), Image.LANCZOS)
-            except (OSError, KeyError) as e:
-                print(f'{name}: {title} のジャケ写を取れなかった({e})')
+                im = Image.alpha_composite(Image.new('RGBA', im.size, 'white'), im).convert('RGB')
+                size = min(480, *im.size)
+                ImageOps.fit(im, (size, size), Image.LANCZOS).save(folder / f"{r['id']}.webp", quality=88, method=6)
+            except OSError as e:
+                print(f"{gs[slug]['name']}: {r['title']} のジャケ写を取れなかった({e})")
                 failed += 1
                 continue
-            no = max([int(m[1]) for f in files if (m := re.match(rf'{kind}{mark}(\d+)\.', f))] or [0]) + 1
-            f = f'{kind}{mark}{no:0{pad}d}.jpg'
-            im.save(folder / f, quality=90)
-            files.append(f)  # いつも最後に足す。途中に入れると、保存してある「えらんだCD」がずれる
-            names[f] = title
-            ids.append(r['id'])
-            have.add((kind, plain(title)))
+            d['files'].append(r['id'])  # いつも最後に足す。順番を変えない
+            d['names'].append(r['title'])
             added += 1
-            print(f"{name}: 追加 {f} {r['date']} {title}")
+            if old:
+                print(f"{gs[slug]['name']}: 追加 {r['title']}")
+        n = len(d['files'])
+        print(f"{gs[slug]['name']}: {n}枚(+{added})")
+        if not n:
+            continue
         if added:
-            build(js, data, folder)
-        else:
-            print(f'{name}: 新しいCDなし({len(files)}枚)')
+            d['cell'] = 320 if n <= 36 else 256
+            d['cols'] = max(2, math.ceil(math.sqrt(n)))
+            d['rows'] = max(2, -(-n // d['cols']))
+            page = Image.new('RGB', (d['cols'] * d['cell'], d['rows'] * d['cell']), 'white')
+            page.paste(sheet(folder, d['files'], d['cols'], d['cell']), (0, 0))
+            d['src'] = webp(page, 82)
+            (jk / f'{slug}.js').write_text(f'(self.JK ||= {{}})["{slug}"] = {dump(d)};\n', encoding='utf-8', newline='\n')
+        # えらぶ画面用の小さい絵。新しいほうから4枚
+        last = d['files'][-4:][::-1]
+        listing.append({**gs[slug], 'n': n, 'pv': webp(sheet(folder, last, len(last), 96), 78)})
+    (jk / 'groups.js').write_text(f'/* ハロプロのグループの一覧。tools/update_jackets.py が作る */\nself.HG = {dump(listing)};\n', encoding='utf-8', newline='\n')
     return 1 if failed else 0
 
 
