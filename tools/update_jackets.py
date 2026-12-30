@@ -3,9 +3,11 @@ GitHub Actions が毎朝動かす(手でも動く: python tools/update_jackets.p
 
 1. グループの一覧と名前とグループカラーを読む。新しいグループも自動で入る(研修生は入れない)
 2. 発売日を過ぎたCD(シングル・アルバム・EP)のうち、まだないジャケ写を img-hello/グループ/ に入れる
+   初回盤と通常盤があるCDは通常盤、通常盤にAとBがあれば A の絵にする
 3. ゲームが使う jk/groups.js(グループの一覧) と jk/グループ.js(ジャケ写を1枚にまとめた絵) を作り直す
 """
 import base64, datetime, html, io, json, math, re, sys, time, unicodedata, urllib.error, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from PIL import Image, ImageCms, ImageOps
 
@@ -104,8 +106,44 @@ def releases(gs, everything):
                     and any(n in plain(artist) for n in names) and not re.search(r'[×&＆]|V\.A', artist) and not SKIP.search(title)
                     and plain(title) not in seen):
                 seen.add(plain(title))
-                out[slug].append({'id': str(r['id']), 'title': title, 'image': urllib.parse.urljoin(BASE, r['image']['url'])})
+                out[slug].append({'id': str(r['id']), 'title': title, 'kind': kind, 'image': urllib.parse.urljoin(BASE, r['image']['url'])})
     return out
+
+
+def normal(page):
+    """CDのページから、通常盤のジャケ写の場所を読む。通常盤Aがあれば A。盤が分かれていなければ None"""
+    ed = re.findall(r'ReleaseItemGallery__image"><img src="([^"]+)"[^>]*></div><a [^>]*ReleaseItemGallery__name[^>]*>([^<]*)<', page)
+    ed = [(re.sub(r'\W', '', unicodedata.normalize('NFKC', html.unescape(name))), url) for url, name in ed if '通常' in name and 'placeholder' not in url]  # placeholder は「Now Printing」の絵
+    return min(ed, key=lambda e: 0 if re.search(r'通常盤A', e[0]) else 1 if e[0] == '通常盤' else 2)[1] if ed else None
+
+
+def cover(id, image=None):
+    """ジャケ写を1枚取ってくる。image は盤が分かれていないCDの絵"""
+    url = normal(get(f'{BASE}/release/{id}/').decode('utf-8')) or image
+    if not url:
+        return None
+    im = picture(io.BytesIO(get(urllib.parse.urljoin(BASE, url))))
+    im = Image.alpha_composite(Image.new('RGBA', im.size, 'white'), im).convert('RGB')
+    size = min(480, *im.size)
+    return ImageOps.fit(im, (size, size), Image.LANCZOS)
+
+
+def to_normal(d, folder):
+    """前に入れたジャケ写を、通常盤の絵に取りかえる(最初の1回だけ)。取れなかった数を返す"""
+    def one(f):
+        try:
+            im = cover(f)
+            if im:
+                im.save(folder / f'{f}.webp', quality=88, method=6)
+            return 0
+        except OSError as e:
+            print(f'{f} の通常盤のジャケ写を取れなかった({e})')
+            return 1
+    with ThreadPoolExecutor(4) as pool:
+        bad = sum(pool.map(one, d['files']))
+    if not bad:
+        d['normal'] = 1
+    return bad
 
 
 def webp(im, quality):
@@ -121,6 +159,15 @@ def sheet(folder, files, cols, cell):
     return out
 
 
+def fill_kinds(d, found):
+    """CDの種類(single・album・ep)を、files と同じ順にそろえる。変わったら True"""
+    if len(d.get('kinds', [])) == len(d['files']):
+        return False
+    ids, titles = {r['id']: r['kind'] for r in found}, {plain(r['title']): r['kind'] for r in found}
+    d['kinds'] = [ids.get(f) or titles.get(plain(n)) or 'single' for f, n in zip(d['files'], d['names'])]
+    return True
+
+
 def dump(v):
     return json.dumps(v, ensure_ascii=False, separators=(',', ':'))
 
@@ -132,26 +179,29 @@ def main():
     for slug in gs:
         if (jk / f'{slug}.js').exists():
             old[slug] = json.loads((jk / f'{slug}.js').read_text(encoding='utf-8').split('=', 2)[2].strip().rstrip(';'))
-    everything = '--all' in sys.argv or any(s not in old for s in gs)
+    # 種類(シングル・アルバム・EP)をまだ覚えていないCDがあれば、全部の年を読み直す
+    everything = '--all' in sys.argv or any(s not in old or len(old[s].get('kinds', [])) != len(old[s]['files']) for s in gs)
     listing = []
     for slug, found in releases(gs, everything).items():
-        d, folder, added = old.get(slug) or {'files': [], 'names': []}, ROOT / 'img-hello' / slug, 0
+        d, folder, added = old.get(slug) or {'files': [], 'names': [], 'normal': 1}, ROOT / 'img-hello' / slug, 0
         folder.mkdir(parents=True, exist_ok=True)
         have = {plain(t) for t in d['names']}
+        kinds = fill_kinds(d, found)
+        redo = not d.get('normal')
+        if redo:
+            failed += to_normal(d, folder)
         for r in found:
             if r['id'] in d['files'] or plain(r['title']) in have:
                 continue
             try:
-                im = picture(io.BytesIO(get(r['image'])))
-                im = Image.alpha_composite(Image.new('RGBA', im.size, 'white'), im).convert('RGB')
-                size = min(480, *im.size)
-                ImageOps.fit(im, (size, size), Image.LANCZOS).save(folder / f"{r['id']}.webp", quality=88, method=6)
+                cover(r['id'], r['image']).save(folder / f"{r['id']}.webp", quality=88, method=6)
             except OSError as e:
                 print(f"{gs[slug]['name']}: {r['title']} のジャケ写を取れなかった({e})")
                 failed += 1
                 continue
             d['files'].append(r['id'])  # いつも最後に足す。順番を変えない
             d['names'].append(r['title'])
+            d['kinds'].append(r['kind'])
             added += 1
             if old:
                 print(f"{gs[slug]['name']}: 追加 {r['title']}")
@@ -159,13 +209,14 @@ def main():
         print(f"{gs[slug]['name']}: {n}枚(+{added})")
         if not n:
             continue
-        if added:
+        if added or redo:
             d['cell'] = 320 if n <= 36 else 256
             d['cols'] = max(2, math.ceil(math.sqrt(n)))
             d['rows'] = max(2, -(-n // d['cols']))
             page = Image.new('RGB', (d['cols'] * d['cell'], d['rows'] * d['cell']), 'white')
             page.paste(sheet(folder, d['files'], d['cols'], d['cell']), (0, 0))
             d['src'] = webp(page, 82)
+        if added or redo or kinds:
             (jk / f'{slug}.js').write_text(f'(self.JK ||= {{}})["{slug}"] = {dump(d)};\n', encoding='utf-8', newline='\n')
         # えらぶ画面用の小さい絵。新しいほうから4枚
         last = d['files'][-4:][::-1]
